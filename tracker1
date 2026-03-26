@@ -1,0 +1,4 @@
+cd /Users/Documents/Stock_tracker
+git init
+git add .
+git commit -m "Stock alert tracker for Railway"
