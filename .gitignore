@@ -1,0 +1,8 @@
+.env
+*.db
+*_tg_offset.txt
+stock_tracker.log
+__pycache__/
+*.pyc
+.DS_Store
+venv/
