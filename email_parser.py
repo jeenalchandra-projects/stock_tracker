@@ -40,7 +40,8 @@ _LEGACY_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
-_TICKER_TOKEN_RE = re.compile(r"\b[A-Z]{1,5}\b")
+_TICKER_TOKEN_RE = re.compile(r"\b[A-Z]{2,5}\b")
+_URL_RE = re.compile(r"https?://\S+")
 
 
 def _decode_payload(msg) -> str:
@@ -66,24 +67,41 @@ def _decode_payload(msg) -> str:
 def _extract_symbol_and_name(preceding: str):
     """Given the text just before an ENTRY/STOP block, pick the ticker + name.
 
-    The ticker is the last all-caps 2-5 letter token that isn't a known label
-    (e.g. LONG). The company name is whatever mixed-case text follows it.
+    In these emails each setup repeats its ticker (bracket marker, bold label,
+    "<TICKER> weekly chart") while company-name words appear once, so the ticker
+    is the most frequent all-caps 2-5 letter token in the block (ties broken by
+    longest, then nearest to the price). This is robust to 2-letter icon codes
+    (IO -> IONQ) and to uppercase words inside names (DT in "DT Midstream").
     """
-    candidates = [
-        t for t in _TICKER_TOKEN_RE.findall(preceding)
-        if t not in _STOPWORDS and len(t) >= 2
-    ]
-    if not candidates:
-        return None, ""
-    symbol = candidates[-1]
+    # Strip URLs, then isolate this setup by cutting at the previous "Stop"
+    # (the boundary between the prior setup and this one), so we don't pick up
+    # the neighbouring ticker's tokens.
+    window = _URL_RE.sub(" ", preceding)
+    cut = window.lower().rfind("stop")
+    if cut != -1:
+        window = window[cut + 4:]
 
-    # Company name: text after the last occurrence of the chosen ticker.
-    tail = preceding[preceding.rfind(symbol) + len(symbol):]
-    # Cut at the first label/marker that signals the end of the name.
-    tail = re.split(r"\b(?:LONG|SHORT)\b|▲|▼|·|\|", tail)[0]
-    tail = re.sub(r"[\s\W_]+", " ", tail).strip()
-    # Drop a trailing bare number (the "1", "2" ordinals in detail blocks).
-    tail = re.sub(r"\s*\d+\s*$", "", tail).strip()
+    tokens = [t for t in _TICKER_TOKEN_RE.findall(window) if t not in _STOPWORDS]
+    if not tokens:
+        return None, ""
+
+    freq = {}
+    for i, t in enumerate(tokens):
+        # score: (count, length, last position) — later entries overwrite ties.
+        freq[t] = (freq.get(t, (0, len(t), 0))[0] + 1, len(t), i)
+    symbol = max(freq, key=freq.get)
+
+    # Company name: text after the ticker's first mention, up to the next
+    # url/price/marker. Cosmetic (used in Telegram messages).
+    idx = window.find(symbol)
+    tail = window[idx + len(symbol):]
+    tail = re.split(r"Entry\s+above|Stop|[▲▼]|\n\s*\n", tail, flags=re.IGNORECASE)[0]
+    tail = tail.replace("[", " ").replace("]", " ")
+    tail = re.sub(r"\b" + re.escape(symbol) + r"\b", " ", tail)  # drop repeated ticker
+    tail = re.sub(r"\b(?:LONG|SHORT)\b", " ", tail)
+    tail = re.sub(r"[·|]", " ", tail)
+    tail = re.sub(r"\b\d+\b", " ", tail)  # drop standalone ordinals (1, 2), keep "Five9"
+    tail = re.sub(r"\s+", " ", tail).strip(" ,.-")
     return symbol, tail
 
 
@@ -109,7 +127,7 @@ def _parse_tickers_from_body(body: str) -> list[dict]:
         stop_price = float(m.group(2).replace(",", ""))
         if breakout_price <= 0 or stop_price <= 0:
             continue
-        window = body[max(0, m.start() - 160):m.start()]
+        window = body[max(0, m.start() - 260):m.start()]
         symbol, company_name = _extract_symbol_and_name(window)
         if not symbol or symbol in seen:
             continue
