@@ -12,6 +12,36 @@ import database
 
 logger = logging.getLogger(__name__)
 
+# Tokens that look like tickers but never are — labels, section headers, indices.
+_STOPWORDS = {
+    "LONG", "SHORT", "ENTRY", "ABOVE", "BELOW", "STOP", "LOSS", "PRO",
+    "THE", "AND", "SETUP", "CASE", "ATH", "TI", "AI", "LLC", "INC", "CORP",
+    "ETF", "REIT", "USD", "EPS", "CEO", "IPO", "NEW", "BUY", "SELL", "HOLD",
+    "TODAY", "WEEK", "MODEL", "MEMBER", "SWING", "PICKS", "ALERT", "ALERTS",
+    "ONLY", "OFF", "NOW", "QQQ", "SPY", "DOW", "XLK", "SP", "ATR", "MA",
+    "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY",
+}
+
+# Current Trade Ideas layout: "ENTRY ABOVE [▲] $X.XX ... STOP [LOSS] [▼] $Y.YY".
+# \s+ and DOTALL make this work whether the body keeps its newlines (text/plain)
+# or has been collapsed to single spaces by our HTML->text fallback.
+_ENTRY_STOP_RE = re.compile(
+    r"ENTRY\s+ABOVE\b[\s:▲]*\$?\s*([\d,]+\.?\d*)"
+    r".{0,80}?"
+    r"\bSTOP\b(?:\s+LOSS)?[\s:▼]*\$?\s*([\d,]+\.?\d*)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Legacy layout, kept as a fallback: "Company Name (TICKER) ... move above $X ... stop at $Y".
+_LEGACY_RE = re.compile(
+    r"([A-Za-z\s\.,&]+?)\s*\(([A-Z]{1,5})\)\s*"
+    r".*?(?:Entry Alert)[:\s]*(?:Look for a move above)\s*\$?([\d,]+\.?\d*)"
+    r".*?(?:Stop Loss)[:\s]*(?:Consider placing a stop at)\s*\$?([\d,]+\.?\d*)",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_TICKER_TOKEN_RE = re.compile(r"\b[A-Z]{1,5}\b")
+
 
 def _decode_payload(msg) -> str:
     """Extract plain text body from email message."""
@@ -33,39 +63,79 @@ def _decode_payload(msg) -> str:
     return ""
 
 
-def _parse_tickers_from_body(body: str) -> list[dict]:
-    """Extract ticker data from email body.
+def _extract_symbol_and_name(preceding: str):
+    """Given the text just before an ENTRY/STOP block, pick the ticker + name.
 
-    Looks for patterns like:
-    - Company Name (TICKER)
-    - Entry Alert: Look for a move above $XXX.XX
-    - Stop Loss: Consider placing a stop at $XXX.XX
+    The ticker is the last all-caps 2-5 letter token that isn't a known label
+    (e.g. LONG). The company name is whatever mixed-case text follows it.
+    """
+    candidates = [
+        t for t in _TICKER_TOKEN_RE.findall(preceding)
+        if t not in _STOPWORDS and len(t) >= 2
+    ]
+    if not candidates:
+        return None, ""
+    symbol = candidates[-1]
+
+    # Company name: text after the last occurrence of the chosen ticker.
+    tail = preceding[preceding.rfind(symbol) + len(symbol):]
+    # Cut at the first label/marker that signals the end of the name.
+    tail = re.split(r"\b(?:LONG|SHORT)\b|▲|▼|·|\|", tail)[0]
+    tail = re.sub(r"[\s\W_]+", " ", tail).strip()
+    # Drop a trailing bare number (the "1", "2" ordinals in detail blocks).
+    tail = re.sub(r"\s*\d+\s*$", "", tail).strip()
+    return symbol, tail
+
+
+def _parse_tickers_from_body(body: str) -> list[dict]:
+    """Extract ticker data from a Trade Ideas alert email body.
+
+    Handles the current layouts, where each setup reads like:
+        SVCO
+        Silvaco
+        ENTRY ABOVE
+        $13.51
+        STOP
+        $10.45
+    i.e. the ticker on its own line (no parentheses) followed by an
+    "ENTRY ABOVE $X ... STOP $Y" block. The legacy "Company Name (TICKER) ...
+    Entry Alert ... Stop Loss ..." layout is still handled as a fallback.
     """
     tickers = []
+    seen = set()
 
-    ticker_pattern = re.compile(
-        r"([A-Za-z\s\.,&]+?)\s*\(([A-Z]{1,5})\)\s*"
-        r".*?(?:Entry Alert|entry alert)[:\s]*(?:Look for a move above|look for a move above)\s*\$?([\d,]+\.?\d*)"
-        r".*?(?:Stop Loss|stop loss)[:\s]*(?:Consider placing a stop at|consider placing a stop at)\s*\$?([\d,]+\.?\d*)",
-        re.DOTALL | re.IGNORECASE,
-    )
-
-    for match in ticker_pattern.finditer(body):
-        company_name = match.group(1).strip()
-        symbol = match.group(2).strip().upper()
-        breakout_price = float(match.group(3).replace(",", ""))
-        stop_price = float(match.group(4).replace(",", ""))
-
-        company_name = re.sub(r"^[\s\W]+", "", company_name)
-        lines = [l.strip() for l in company_name.split("\n") if l.strip()]
-        if lines:
-            company_name = lines[-1]
-
+    for m in _ENTRY_STOP_RE.finditer(body):
+        breakout_price = float(m.group(1).replace(",", ""))
+        stop_price = float(m.group(2).replace(",", ""))
+        if breakout_price <= 0 or stop_price <= 0:
+            continue
+        window = body[max(0, m.start() - 160):m.start()]
+        symbol, company_name = _extract_symbol_and_name(window)
+        if not symbol or symbol in seen:
+            continue
+        seen.add(symbol)
         tickers.append({
             "symbol": symbol,
             "company_name": company_name,
             "breakout_price": breakout_price,
             "stop_price": stop_price,
+        })
+
+    # Fallback: legacy "(TICKER)" format, for any symbols not already found.
+    for m in _LEGACY_RE.finditer(body):
+        symbol = m.group(2).strip().upper()
+        if symbol in seen:
+            continue
+        name = re.sub(r"^[\s\W]+", "", m.group(1).strip())
+        lines = [l.strip() for l in name.split("\n") if l.strip()]
+        if lines:
+            name = lines[-1]
+        seen.add(symbol)
+        tickers.append({
+            "symbol": symbol,
+            "company_name": name,
+            "breakout_price": float(m.group(3).replace(",", "")),
+            "stop_price": float(m.group(4).replace(",", "")),
         })
 
     return tickers
@@ -124,11 +194,21 @@ def check_emails() -> list[dict]:
             if not body:
                 continue
 
-            if "entry alert" not in body.lower():
+            low = body.lower()
+            if "entry above" not in low and "entry alert" not in low:
                 database.mark_email_processed(uid)
                 continue
 
             tickers = _parse_tickers_from_body(body)
+            if not tickers:
+                # Gate matched but nothing parsed — likely another format change.
+                # Log a snippet so it's visible in Railway instead of failing silently.
+                logger.warning(
+                    "Email looked like an alert but no tickers parsed (uid=%s). "
+                    "Body snippet: %s",
+                    uid,
+                    " ".join(body.split())[:400],
+                )
             today = date.today()
 
             for t in tickers:
